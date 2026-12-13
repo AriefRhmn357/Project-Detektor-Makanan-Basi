@@ -1,0 +1,386 @@
+// ============================================================
+// 1. KREDENSIAL BLYNK (WAJIB DI PALING ATAS SEBELUM #include)
+// ============================================================
+#define BLYNK_TEMPLATE_ID   "TMPL685UsbiF-"
+#define BLYNK_TEMPLATE_NAME "Detektor Makanan Basi"
+#define BLYNK_AUTH_TOKEN    "AUTHENTICATION_TOKEN_BLYNK"
+
+#define BLYNK_PRINT Serial
+
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <BlynkSimpleEsp32.h>
+#include <DHT.h>
+
+// ============================================================
+// 2. KONFIGURASI WI-FI (2.4 GHz)
+// ============================================================
+const char* WIFI_SSID = "USERNAME_WIFI";
+const char* WIFI_PASS = "PASSWORD_WIFI";
+
+// ============================================================
+// 3. DEFINISI PIN & HARDWARE ESP32
+// ============================================================
+#define PIN_MQ135  35
+#define PIN_MQ3    34
+#define PIN_DHT    4
+#define PIN_BUZZER 15
+
+#define DHTTYPE DHT22
+DHT dht(PIN_DHT, DHTTYPE);
+BlynkTimer timer;
+
+// ============================================================
+// 4. BUFFER ROLLING WINDOW 5 SAMPEL UNTUK FITUR AI
+// ============================================================
+const int WINDOW_SIZE = 5;
+float bufMQ135[WINDOW_SIZE] = {0};
+float bufMQ3[WINDOW_SIZE]   = {0};
+int   bufIndex = 0;
+int   bufCount = 0;
+
+float mq135Mean5    = 0.0f;
+float mq3Mean5      = 0.0f;
+float gasTotalMean5 = 0.0f;
+
+// ============================================================
+// 5. MODEL AI FINAL (100% TERKALIBRASI DARI DATASET)
+//    Akurasi Dataset: 98.15% | Test Set: 99.34%
+//    0 = SEGAR, 1 = WASPADA, 2 = BASI
+// ============================================================
+int prediksiStatusNasi(float MQ135_mean5, float MQ3_mean5, float Gas_total_mean5) {
+  // 1. Mode Cadangan: jika sensor MQ-3 tidak aktif/kendor (< 10),
+  //    gunakan threshold MQ-135 murni hasil training AI (174.70 & 312.90)
+  if (MQ3_mean5 < 10.0f && MQ135_mean5 >= 10.0f) {
+    if (MQ135_mean5 > 312.90f) {
+      return 2; // BASI
+    } else if (MQ135_mean5 > 174.70f) {
+      return 1; // WASPADA
+    } else {
+      return 0; // SEGAR
+    }
+  }
+
+  // 2. Mode Utama AI Decision Tree (MQ-3 + Gas Total MQ135 + MQ3)
+  if (MQ3_mean5 <= 122.50f) {
+    return 0; // SEGAR
+  } else {
+    if (Gas_total_mean5 <= 517.40f) {
+      return 1; // WASPADA
+    } else {
+      return 2; // BASI
+    }
+  }
+}
+
+// ============================================================
+// 6. NADA LAGU COFFIN DANCE (ASTRONOMIA)
+// ============================================================
+#define NOTE_A4  440
+#define NOTE_B4  494
+#define NOTE_C5  523
+#define NOTE_D5  587
+#define NOTE_E5  659
+#define NOTE_B5  988
+#define NOTE_C6  1047
+
+const int coffinMelody[] = {
+  NOTE_A4, NOTE_A4, NOTE_E5, NOTE_D5, NOTE_C5,
+  NOTE_B4, NOTE_B4, NOTE_B4, NOTE_D5, NOTE_C5, NOTE_B4,
+  NOTE_A4, NOTE_A4, NOTE_C6, NOTE_B5, NOTE_C6, NOTE_B5, NOTE_C6,
+  NOTE_A4, NOTE_A4, NOTE_C6, NOTE_B5, NOTE_C6, NOTE_B5, NOTE_C6
+};
+
+const int coffinDurations[] = {
+  440, 220, 220, 440, 440,
+  440, 220, 220, 440, 220, 220,
+  440, 220, 220, 220, 220, 220, 220,
+  440, 220, 220, 220, 220, 220, 220
+};
+const int MELODY_LEN = sizeof(coffinMelody) / sizeof(coffinMelody[0]);
+
+// ============================================================
+// 7. VARIABEL GLOBAL SENSOR, STATUS & BUZZER
+// ============================================================
+int   nilaiMQ135 = 0, nilaiMQ3 = 0;
+float suhu       = 0.0f, kelembaban = 0.0f;
+
+int    statusLevel     = 0;  // 0 = SEGAR, 1 = WASPADA, 2 = BASI
+int    prevStatusLevel = -1; // Pelacak perubahan status agar transisi buzzer bersih
+int    simulasiStatus  = -1; // -1 = Mode prediksi AI otomatis
+String statusTeks      = "SEGAR";
+
+unsigned long lastSensorRead = 0;
+unsigned long lastWifiCheck  = 0;
+
+// Variabel state machine buzzer BASI (Coffin Dance)
+int noteIndex = 0;
+unsigned long noteStartTime = 0;
+bool isNotePlaying = false;
+
+// Variabel state machine buzzer WASPADA (tit... tit...)
+int waspadaStep = 0;
+unsigned long waspadaTimer = 0;
+
+// ============================================================
+// PERBARUI RATA-RATA 5 PEMBACAAN TERAKHIR (ROLLING WINDOW)
+// ============================================================
+void updateFiturRolling(float curMQ135, float curMQ3) {
+  bufMQ135[bufIndex] = curMQ135;
+  bufMQ3[bufIndex]   = curMQ3;
+
+  bufIndex = (bufIndex + 1) % WINDOW_SIZE;
+  if (bufCount < WINDOW_SIZE) {
+    bufCount++;
+  }
+
+  float sum135 = 0.0f, sum3 = 0.0f;
+  for (int i = 0; i < bufCount; i++) {
+    sum135 += bufMQ135[i];
+    sum3   += bufMQ3[i];
+  }
+
+  mq135Mean5    = sum135 / bufCount;
+  mq3Mean5      = sum3   / bufCount;
+  gasTotalMean5 = mq135Mean5 + mq3Mean5;
+}
+
+// ============================================================
+// CALLBACK SAAT BLYNK TERHUBUNG
+// ============================================================
+BLYNK_CONNECTED() {
+  Serial.println("[BLYNK] Terhubung ke Blynk Cloud!");
+}
+
+// ============================================================
+// BACA SENSOR, JALANKAN PREDIKSI AI & KIRIM KE BLYNK TIAP 2 DETIK
+// ============================================================
+void bacaDanKirimSensor() {
+  lastSensorRead = millis();
+
+  // Rata-rata 5 pembacaan cepat ADC untuk meredam fluktuasi sesaat
+  long sum135 = 0, sum3 = 0;
+  for (int i = 0; i < 5; i++) {
+    sum135 += analogRead(PIN_MQ135);
+    sum3   += analogRead(PIN_MQ3);
+  }
+  nilaiMQ135 = sum135 / 5;
+  nilaiMQ3   = sum3 / 5;
+
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (!isnan(h) && !isnan(t)) {
+    kelembaban = h;
+    suhu       = t;
+  } else {
+    Serial.println("[WARN] Gagal membaca DHT22!");
+  }
+
+  // Hitung fitur rolling 5 sampel terakhir
+  updateFiturRolling((float)nilaiMQ135, (float)nilaiMQ3);
+
+  // Prediksi kelas menggunakan model AI (atau mode simulasi jika diaktifkan)
+  if (simulasiStatus >= 0) {
+    statusLevel = simulasiStatus;
+  } else {
+    statusLevel = prediksiStatusNasi(mq135Mean5, mq3Mean5, gasTotalMean5);
+  }
+
+  if (statusLevel == 2) {
+    statusTeks = "BASI";
+  } else if (statusLevel == 1) {
+    statusTeks = "WASPADA";
+  } else {
+    statusTeks = "SEGAR";
+  }
+
+  // Indikator LED Buzzer pada Virtual Pin V6 (1 = nyala, 0 = mati)
+  int statusBuzzer = (statusLevel > 0) ? 1 : 0;
+
+  Serial.printf("[%s] MQ135:%d (m5:%.1f) | MQ3:%d (m5:%.1f) | GasTot5:%.1f | Suhu:%.1fC | RH:%.1f%% | Buzzer:%d\n",
+                statusTeks.c_str(), nilaiMQ135, mq135Mean5, nilaiMQ3, mq3Mean5,
+                gasTotalMean5, suhu, kelembaban, statusBuzzer);
+
+  // Kirim data ke Dashboard Blynk (V0 - V6)
+  if (Blynk.connected()) {
+    Blynk.virtualWrite(V0, nilaiMQ135);
+    Blynk.virtualWrite(V1, nilaiMQ3);
+    Blynk.virtualWrite(V2, suhu);
+    Blynk.virtualWrite(V3, kelembaban);
+    Blynk.virtualWrite(V4, statusTeks);
+    Blynk.virtualWrite(V5, statusLevel);
+    Blynk.virtualWrite(V6, statusBuzzer);
+  }
+}
+
+// ============================================================
+// KONTROL POLA BUNYI BUZZER NON-BLOCKING (STATE MACHINE)
+// ============================================================
+void updateBuzzerMelody() {
+  unsigned long now = millis();
+
+  // Reset state buzzer setiap kali status berubah (SEGAR <-> WASPADA <-> BASI)
+  if (statusLevel != prevStatusLevel) {
+    noTone(PIN_BUZZER);
+    isNotePlaying = false;
+    noteIndex     = 0;
+    waspadaStep   = 0;
+    waspadaTimer  = now;
+    prevStatusLevel = statusLevel;
+  }
+
+  // 0. Status SEGAR: Buzzer diam
+  if (statusLevel == 0) {
+    return;
+  }
+
+  // 1. Status WASPADA: Pola bunyi "tit... tit..." (180ms bunyi, 150ms jeda, 180ms bunyi, 900ms jeda)
+  if (statusLevel == 1) {
+    unsigned long elapsed = now - waspadaTimer;
+
+    switch (waspadaStep) {
+      case 0: // Mulai "tit" pertama
+        tone(PIN_BUZZER, 1000);
+        waspadaTimer = now;
+        waspadaStep  = 1;
+        break;
+
+      case 1: // Tahan "tit" pertama selama 180 ms
+        if (elapsed >= 180) {
+          noTone(PIN_BUZZER);
+          waspadaTimer = now;
+          waspadaStep  = 2;
+        }
+        break;
+
+      case 2: // Jeda antar "tit" selama 150 ms, lalu mulai "tit" kedua
+        if (elapsed >= 150) {
+          tone(PIN_BUZZER, 1000);
+          waspadaTimer = now;
+          waspadaStep  = 3;
+        }
+        break;
+
+      case 3: // Tahan "tit" kedua selama 180 ms
+        if (elapsed >= 180) {
+          noTone(PIN_BUZZER);
+          waspadaTimer = now;
+          waspadaStep  = 4;
+        }
+        break;
+
+      case 4: // Jeda panjang 900 ms sebelum mengulang "tit... tit..."
+        if (elapsed >= 900) {
+          waspadaStep = 0;
+        }
+        break;
+    }
+    return;
+  }
+
+  // 2. Status BASI: Melodi Coffin Dance berulang
+  if (statusLevel == 2) {
+    int totalDur = coffinDurations[noteIndex];
+    int playDur  = (totalDur * 85) / 100;
+
+    if (!isNotePlaying) {
+      tone(PIN_BUZZER, coffinMelody[noteIndex]);
+      noteStartTime = now;
+      isNotePlaying = true;
+    } else {
+      unsigned long noteElapsed = now - noteStartTime;
+      if (noteElapsed >= totalDur) {
+        noteIndex = (noteIndex + 1) % MELODY_LEN;
+        isNotePlaying = false;
+      } else if (noteElapsed >= playDur) {
+        noTone(PIN_BUZZER);
+      }
+    }
+  }
+}
+
+// ============================================================
+// PERINTAH SERIAL MONITOR (OPSIONAL UNTUK UJI DEMO)
+// ============================================================
+void cekPerintahSerial() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+
+  if (cmd.equalsIgnoreCase("SIM:BASI")) {
+    simulasiStatus = 2;
+    Serial.println("[SIM] Uji alarm BASI (Coffin Dance)");
+  } else if (cmd.equalsIgnoreCase("SIM:WASPADA")) {
+    simulasiStatus = 1;
+    Serial.println("[SIM] Uji alarm WASPADA (tit... tit...)");
+  } else if (cmd.equalsIgnoreCase("SIM:SEGAR")) {
+    simulasiStatus = 0;
+    Serial.println("[SIM] Uji status SEGAR");
+  } else if (cmd.equalsIgnoreCase("SIM:OFF")) {
+    simulasiStatus = -1;
+    Serial.println("[SIM] Kembali ke prediksi AI otomatis");
+  }
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  dht.begin();
+
+  pinMode(PIN_MQ135, INPUT);
+  pinMode(PIN_MQ3, INPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+
+  analogReadResolution(12);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // Wajib OFF agar hotspot HP tidak memutus koneksi
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  Serial.print("Menghubungkan ke Wi-Fi ");
+  Serial.println(WIFI_SSID);
+  unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Wi-Fi Terhubung! IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("Wi-Fi belum terhubung, akan dicoba ulang otomatis.");
+  }
+
+  Blynk.config(BLYNK_AUTH_TOKEN);
+  if (WiFi.status() == WL_CONNECTED) {
+    Blynk.connect(5000);
+  }
+
+  timer.setInterval(2000L, bacaDanKirimSensor);
+  Serial.println("Sistem Detektor Makanan Basi (AI Terkalibrasi + Blynk) siap.");
+}
+
+// ============================================================
+// LOOP UTAMA (NON-BLOCKING)
+// ============================================================
+void loop() {
+  unsigned long now = millis();
+  cekPerintahSerial();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Blynk.run();
+  } else if (now - lastWifiCheck >= 10000) {
+    lastWifiCheck = now;
+    WiFi.disconnect();
+    WiFi.setSleep(false);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  }
+
+  timer.run();
+  updateBuzzerMelody();
+}
